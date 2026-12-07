@@ -5,7 +5,11 @@ import {
 } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import { isRemoteUrl, remoteImagesAllowed } from "./remoteimages";
-import { fittedImageWidth, requestedImageWidth } from "./imagefit";
+import {
+  fittedImageWidth,
+  imageWidthCss,
+  requestedImageWidth,
+} from "./imagefit";
 import { imageReferenceAt } from "./imageref";
 import {
   AmbiguousImageError,
@@ -43,6 +47,8 @@ import { pageBreaksField } from "./pagination";
 import { tableExtensions } from "./tablewidget";
 import { mathExtensions } from "./math";
 import { footnoteExtensions } from "./footnotes";
+import { liveCitations } from "./livecitations";
+import { findCitations, namesReferences } from "./citationsyntax";
 import { markupRepair } from "./repair";
 import { formatShortcut } from "./platform";
 
@@ -133,6 +139,14 @@ function isDataUrl(url: string): boolean {
   return /^data:/i.test(url.trim());
 }
 
+/** The page body width in px (--page-body-w, set by applyPageVars): the
+ * widest an image gets, as in the PDF, even on a wider page-layout-off line.
+ * Infinity when unset (tests), so it never caps anything there. */
+function pageBodyWidth(img: HTMLElement): number {
+  const w = parseFloat(getComputedStyle(img).getPropertyValue("--page-body-w"));
+  return Number.isFinite(w) ? w : Infinity;
+}
+
 class ImageWidget extends WidgetType {
   /** Whether this is a remote image the reader has not opted into loading —
    * captured at construction, not re-read live in toDOM/eq, because eq()
@@ -211,9 +225,7 @@ class ImageWidget extends WidgetType {
     img.alt = this.alt;
     if (this.alt !== "") img.title = this.alt;
     if (this.width !== "") {
-      img.style.width = /^\d+$/.test(this.width)
-        ? `${this.width}px`
-        : this.width; // e.g. "100%"
+      img.style.width = imageWidthCss(this.width);
     }
     img.addEventListener("load", () => {
       // An explicit width can ask for more height than the page body allows
@@ -225,7 +237,10 @@ class ImageWidget extends WidgetType {
         const cap = parseFloat(getComputedStyle(img).maxHeight);
         const requested = requestedImageWidth(
           this.width,
-          wrap.parentElement?.clientWidth ?? img.clientWidth,
+          Math.min(
+            wrap.parentElement?.clientWidth ?? img.clientWidth,
+            pageBodyWidth(img),
+          ),
         );
         if (Number.isFinite(cap) && Number.isFinite(requested)) {
           const fitted = fittedImageWidth(
@@ -253,9 +268,11 @@ class ImageWidget extends WidgetType {
       e.stopPropagation();
       const startX = e.clientX;
       const startW = img.offsetWidth;
-      const maxW =
+      const maxW = Math.min(
         (wrap.parentElement?.clientWidth ?? 800) -
-        (wrap.offsetLeft - (wrap.parentElement?.offsetLeft ?? 0));
+          (wrap.offsetLeft - (wrap.parentElement?.offsetLeft ?? 0)),
+        pageBodyWidth(img),
+      );
       let committed = startW;
       const onMove = (ev: MouseEvent) => {
         committed = Math.max(
@@ -524,6 +541,29 @@ export function buildLivePreviewDecorations(
   const inCriticMark = (nodeFrom: number, nodeTo: number) =>
     criticRegions.some((r) => r.from <= nodeFrom && nodeTo <= r.to);
 
+  // The parser reads every `[…]` as a link, so a citation `[@key]` and the
+  // bracket of `@key [p. 3]` arrive as Link nodes. They are not links: the
+  // citation plugin (livecitations.ts) renders them, and hiding their marks
+  // here would collide with that. Citations are found per line, once.
+  const citationsByLine = new Map<number, { from: number; to: number }[]>();
+  // Without references in the header a bracket is a link, as it was before.
+  const citationsOn = namesReferences(
+    state.doc.sliceString(0, frontmatterEnd(state)),
+  );
+  const inCitation = (nodeFrom: number, nodeTo: number) => {
+    if (!citationsOn) return false;
+    const line = state.doc.lineAt(nodeFrom);
+    let found = citationsByLine.get(line.number);
+    if (found === undefined) {
+      found = findCitations(line.text).map((c) => ({
+        from: line.from + c.from,
+        to: line.from + c.to,
+      }));
+      citationsByLine.set(line.number, found);
+    }
+    return found.some((r) => r.from <= nodeFrom && nodeTo <= r.to);
+  };
+
   // Leading YAML front matter (the opt-in metadata format): style its lines as
   // a muted metadata block instead of letting `---` render as horizontal rules
   // and the key:value lines read as body text. Only relevant in the top chunk.
@@ -650,7 +690,7 @@ export function buildLivePreviewDecorations(
         case "LinkMark":
           // Inline links show only their text; the URL is edited via the
           // link command (Ctrl+K). Image marks are hidden by the Image case.
-          if (parentName === "Link") {
+          if (parentName === "Link" && !inCitation(node.from, node.to)) {
             hideRange(node.from, node.to);
           }
           break;
@@ -864,6 +904,7 @@ export function buildLivePreviewDecorations(
         }
 
         case "Link": {
+          if (inCitation(node.from, node.to)) break;
           const urlNode = node.node.getChild("URL");
           const url =
             urlNode === null ? null : state.sliceDoc(urlNode.from, urlNode.to);
@@ -1238,6 +1279,7 @@ export function livePreviewExtensions(): Extension {
     livePreviewPlugin,
     mathExtensions(),
     footnoteExtensions(),
+    liveCitations(),
     pageBreaksField,
     tableExtensions(),
     paragraphGuard,
